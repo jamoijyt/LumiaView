@@ -5,11 +5,27 @@ using System.Runtime.InteropServices;
 
 namespace LumiaView;
 
-/// <summary>A simulated Lumia 950 that follows the real driver's state machine. Used by --demo and by the tests.</summary>
+/// <summary>A simulated Lumia that follows the real driver's state machine. Used by --demo and by the tests.</summary>
 internal sealed class FakePhone : IPhoneFinder
 {
-    public const int W = 450, H = 800, ScreenW = 720, ScreenH = 1280;
-    private const int Pitch = 928; // rows are padded to 464 pixels
+    public Lumia Model { get; }
+    /// <summary>Picture size, and the screen size the phone reports. Touches use the latter.</summary>
+    public int W { get; }
+    public int H { get; }
+    public int ScreenW { get; }
+    public int ScreenH { get; }
+    private int Pitch => (W * 2 + 31) / 32 * 32; // a real 950 sends 450-pixel rows padded to 464
+
+    public FakePhone(Lumia? model = null)
+    {
+        Model = model ?? Lumia.Find("Lumia 950")!;
+        (W, H) = (Model.UsbPicture.Width, Model.UsbPicture.Height);
+        (ScreenW, ScreenH) = (Model.Screen.Width, Model.Screen.Height);
+        if (ScreenW == 1440) (ScreenW, ScreenH) = (720, 1280); // seen on a real 950
+    }
+
+    /// <summary>When set, headers leave the sizes out, like the oldest phone software.</summary>
+    public bool NoSizes { get; set; }
     /// <summary>1024 on USB 3, 512 on USB 2.</summary>
     public int HeaderSize { get; set; } = 1024;
     private readonly object _lock = new();
@@ -101,8 +117,10 @@ internal sealed class FakePhone : IPhoneFinder
             void U32(int o, uint v) => BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(o), v);
             void U16(int o, int v) => BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(o), (ushort)v);
             U32(0, Protocol.Magic); U32(4, 2); U32(8, (uint)data.Length);
-            U32(0x18, 16); U32(0x1C, Pitch);
-            U16(0x20, ScreenW); U16(0x22, ScreenH); U16(0x24, W); U16(0x26, H); U16(0x28, Orientation);
+            U32(0x18, 16); U32(0x1C, (uint)Pitch);
+            if (NoSizes) U32(0x1C, 0);
+            else { U16(0x20, ScreenW); U16(0x22, ScreenH); U16(0x24, W); U16(0x26, H); }
+            U16(0x28, Orientation);
             var bits = bmp.LockBits(new Rectangle(0, 0, W, H), ImageLockMode.ReadOnly, PixelFormat.Format16bppRgb565);
             for (int y = 0; y < H; y++) Marshal.Copy(bits.Scan0 + y * bits.Stride, data, HeaderSize + y * Pitch, W * 2);
             bmp.UnlockBits(bits);
@@ -152,7 +170,7 @@ internal sealed class FakePhone : IPhoneFinder
         private byte[]? _data;
         private byte[] _pending = [];
 
-        public string Name => "Simulated Lumia 950";
+        public string Name => $"Simulated Lumia {phone.Model.Model}";
         public WaitHandle ReadDone => _done;
         public bool Control(byte request) => phone.Control(request);
         public bool Write(byte[] message) { if (!phone.Plugged) return false; phone.Receive(message); return true; }
