@@ -4,8 +4,11 @@ Shows, controls and records a Lumia 950 on a Windows PC.
 
 Tried with a Lumia 950 over USB 3. Other Windows Phone 8.1 and Windows 10 Mobile phones use the same protocol, but are untested.
 
-You need 64-bit Windows, the .NET 9 SDK to build it, and ffmpeg on PATH for recording. [Build it](#building), then run
-`dist\LumiaView.exe`. Add `--demo` to try it with a simulated phone.
+Download `LumiaView.exe` from the [latest release](https://github.com/jamoijyt/LumiaView/releases/latest), or
+[build it yourself](#building). Start it with `--demo` to try it with a simulated phone.
+
+You need 64-bit Windows, the [.NET 9 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/9.0) (the SDK for
+building), and ffmpeg on PATH for recording.
 
 ## Phone screen (USB)
 
@@ -49,3 +52,7 @@ Videos go to `Videos\LumiaView`, screenshots to `Pictures\LumiaView`. Recording 
 
 The USB protocol was worked out by others: evolution124/WinPhoneProjection, fredericGette/Lumia520,
 Bebber228/WpMirror and Chinmay-KB/glance. The code here is written from their documentation.
+
+## Licence
+
+[MIT](LICENSE)
