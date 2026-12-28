@@ -1,11 +1,12 @@
 # LumiaView
 
-Shows, controls and records a Lumia 950 on a Windows PC.
+Shows, controls and records a Windows 10 Mobile Lumia on a Windows PC.
 
-Tried with a Lumia 950 over USB 3. Other Windows Phone 8.1 and Windows 10 Mobile phones use the same protocol, but are untested.
+Tried with a real Lumia 950 over USB 3. The [other Lumias](#supported-phones) are tested with a simulated phone only.
 
 Download `LumiaView.exe` from the [latest release](https://github.com/jamoijyt/LumiaView/releases/latest), or
-[build it yourself](#building). Start it with `--demo` to try it with a simulated phone.
+[build it yourself](#building). Start it with `--demo` to try it with a simulated
+phone, or `--demo 640 XL` for a particular one.
 
 You need 64-bit Windows, the [.NET 9 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/9.0) (the SDK for
 building), and ffmpeg on PATH for recording.
@@ -31,7 +32,25 @@ building), and ffmpeg on PATH for recording.
 The phone only sends a picture when its screen changes, and decides the rate itself. The number next to its name
 is what is really arriving and being shown.
 
-The phone sends 450x800 in 16-bit colour over USB, whatever its screen size; Quality mode improves that on the PC. There is no sound and no keyboard input over this link.
+The phone sends a small picture in 16-bit colour over USB; Quality mode improves that on the PC. The sizes above are for a
+Lumia 950, and the others are listed below. There is no sound and no keyboard input over this link.
+
+## Supported phones
+
+Every Lumia that can run Windows 10 Mobile. The phone's own software decides the size of the USB picture.
+
+| Screen | USB picture | Sold with Windows 10 | Official upgrade | Unofficial |
+|---|---|---|---|---|
+| 480x800 | 480x800 | | 430, 435, 532 | 520, 521, 525, 526, 620, 625, 720, 810, 820, 822 |
+| 480x854 | 480x854 | | 635, 636, 638 (1 GB versions) | 530, 630 |
+| 540x960 | 450x800 | | 535 | |
+| 720x1280 | 450x800 | 550, 650 | 540, 640, 640 XL, 730, 735, 830 | 1320 |
+| 768x1280 | 480x800 | | | 920, 925, 928, 1020 |
+| 1080x1920 | 450x800 | | 929 (Icon), 930, 1520 | |
+| 1440x2560 | 450x800 | 950, 950 XL | | |
+
+"Unofficial" phones weren't on Microsoft's upgrade list, but could get Windows 10 Mobile through the preview program or
+Microsoft's later cable updater. Continuum itself needs a phone that supports it, such as the 950 and 950 XL.
 
 ## Continuum (wireless)
 

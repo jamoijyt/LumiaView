@@ -227,6 +227,68 @@ void PicturePosition()
     }
 }
 
+void PhoneList()
+{
+    Check(Lumia.All.Select(p => p.Model).Distinct().Count() == Lumia.All.Count, $"{Lumia.All.Count} phones, none listed twice");
+    foreach (var (name, model) in new[] { ("Lumia 950 (RM-1104)", "950"), ("Lumia 950 XL Dual SIM (RM-1116)", "950 XL"), ("Microsoft Lumia 640 XL LTE", "640 XL"), ("Lumia 640 LTE", "640"), ("NOKIA Lumia 1020", "1020"), ("Nokia Lumia Icon", "929"), ("Lumia 9500", null), ("Windows phone", null) })
+        Check(Lumia.Find(name)?.Model == model, $"\"{name}\" is recognised as {model ?? "nothing"}");
+}
+
+// One phone of every screen size, on USB 2 and USB 3, through the whole path: USB, picture, clicks, video.
+void EveryResolution()
+{
+    var sizes = Lumia.All.GroupBy(p => p.Screen).Select(g => g.First()).ToArray();
+    Check(sizes.Length == 7, $"{sizes.Length} different screen sizes");
+    Parallel.ForEach(sizes.SelectMany(p => new[] { (p, 512), (p, 1024) }), new ParallelOptions { MaxDegreeOfParallelism = 4 }, x =>
+    {
+        var (model, header) = x;
+        string name = $"{model.Screen.Width}x{model.Screen.Height} (Lumia {model.Model}), {header}-byte header";
+        var phone = new FakePhone(model) { HeaderSize = header, Corners = true };
+        using var s = new PhoneSession(phone);
+        s.Start();
+        Until(() => s.Status.State == LinkState.Live);
+        Bitmap? b = null;
+        long v = 0;
+        s.Frames.CopyTo(ref b, ref v, out var info);
+        int r = phone.W - 1, d = phone.H - 1;
+        Check(b != null && b.Size == model.UsbPicture && b.GetPixel(0, 0).R > 240 && b.GetPixel(r, 0).G > 240 && b.GetPixel(0, d).B > 240 && b.GetPixel(r, d).R > 240 && b.GetPixel(r / 2, d / 2).R == 0, $"{name}: picture {info.Width}x{info.Height} is in place");
+        Check(Math.Abs(info.Width * model.Screen.Height / (double)(info.Height * model.Screen.Width) - 1) < 0.01, $"{name}: not stretched");
+
+        // Click the middle of the bottom right quarter in a window with a different shape, in every rotation.
+        foreach (int cw in new[] { 0, 90, 180, 270 })
+        {
+            var map = new ViewMap(info, cw, new RectangleF(0, 0, 1000, 700));
+            var corner = cw switch { 0 => new PointF(.75f, .75f), 90 => new(.25f, .75f), 180 => new(.25f, .25f), _ => new(.75f, .25f) };
+            var p = map.ToPhone(new PointF(map.Bounds.X + map.Bounds.Width * corner.X, map.Bounds.Y + map.Bounds.Height * corner.Y));
+            s.TouchDown(p.X, p.Y);
+            s.TouchUp(p.X, p.Y);
+            int want = 2 * (cw / 90 + 1);
+            Until(() => phone.Inputs.Count >= want);
+            var m = phone.Inputs[want - 1].Message;
+            Check(Math.Abs(U16(m, 0x2C) - phone.ScreenW * .75) < 3 && Math.Abs(U16(m, 0x2E) - phone.ScreenH * .75) < 3, $"{name}: click arrives at the right spot at {cw} degrees");
+        }
+        if (header == 512) return;
+        foreach (var mode in Enum.GetValues<StreamMode>())
+        {
+            string file = Path.Combine(temp, $"{model.Model}-{mode}.mp4");
+            var recorder = new PhoneRecorder(Recorder.FindFfmpeg()!, s.Frames, () => 0, file, mode);
+            Thread.Sleep(700);
+            recorder.StopAsync().Wait();
+            int scale = mode == StreamMode.Quality ? 2 : 1;
+            string size = Run("ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", file);
+            Check(size == $"{phone.W * scale},{phone.H * scale}", $"{name}: {mode} video is {size}");
+        }
+    });
+    foreach (var model in sizes.DistinctBy(p => p.UsbPicture).Where(p => p.UsbPicture.Width == 480)) // 450-pixel rows are padded, so they always come with sizes
+        foreach (int header in new[] { 512, 1024 })
+        {
+            using var s = new PhoneSession(new FakePhone(model) { HeaderSize = header, NoSizes = true });
+            s.Start();
+            Until(() => s.Status.State == LinkState.Live);
+            Check(new Size(s.Frames.Info.Width, s.Frames.Info.Height) == model.UsbPicture, $"{model.UsbPicture.Width}x{model.UsbPicture.Height} is recognised without sizes in a {header}-byte header");
+        }
+}
+
 void QualityMode()
 {
     // A gentle ramp, rounded to 16-bit colour like on the phone, next to a hard edge.
@@ -369,7 +431,7 @@ void RealUsb()
     Check(UsbPhoneFinder.Report().Contains("Projection interface found"), "USB report works");
 }
 
-var groups = new Action[] { InputFormat, Framing, Mapping, Drawing, Session, PicturePosition, QualityMode, SplitReads, PhoneRecording, WindowRecording, RealUsb }
+var groups = new Action[] { InputFormat, Framing, Mapping, Drawing, Session, PicturePosition, PhoneList, EveryResolution, QualityMode, SplitReads, PhoneRecording, WindowRecording, RealUsb }
     .Select(t => (Name: t.Method.Name.Split("g__")[^1].Split('|')[0], Task: Task.Factory.StartNew(() =>
     {
         try { t(); } catch (Exception e) { Check(false, $"{t.Method.Name}: {e.GetBaseException()}"); }

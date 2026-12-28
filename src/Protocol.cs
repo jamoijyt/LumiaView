@@ -40,6 +40,7 @@ internal static class Protocol
         if (bpp is not (2 or 4)) return false; // 16 by default; a registry value on the phone can make it 32
 
         int w = U16(data, 0x24), h = U16(data, 0x26);
+        if (w == 0 && h == 0) (w, h) = GuessSize(data.Length, bpp);
         if (w is 0 or > 4096 || h is 0 or > 4096) return false;
         uint pitch = U32(data, 0x1C);
         stride = pitch >= w * bpp && pitch <= 16384 ? (int)pitch : w * bpp;
@@ -51,6 +52,14 @@ internal static class Protocol
         int sw = U16(data, 0x20), sh = U16(data, 0x22);
         info = new FrameInfo(w, h, sw == 0 ? w : sw, sh == 0 ? h : sh, U16(data, 0x28), bpp);
         return true;
+    }
+
+    /// <summary>For headers without sizes: these are the only pictures phones send. Microsoft's viewer guesses the same way.</summary>
+    private static (int, int) GuessSize(int length, int bpp)
+    {
+        foreach (var (w, h) in new[] { (480, 800), (480, 854), (450, 800), (480, 640) })
+            if (length - w * h * bpp is HeaderSize or 2 * HeaderSize) return (w, h);
+        return default;
     }
 
     public static byte[] Touch(ushort id, ContactState now, ContactState before, int x, int y)

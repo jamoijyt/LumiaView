@@ -21,6 +21,7 @@ internal sealed class MainForm : Form
     private Recorder? _phoneRecording, _continuumRecording;
     private Rectangle _windowed;
     private bool _maximised, _closing;
+    private Size _untouched; // the window's size as long as only this app has set it
 
     public MainForm(IPhoneFinder finder)
     {
@@ -161,6 +162,7 @@ internal sealed class MainForm : Form
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+        _untouched = ClientSize;
         ShowStatus();
         _session.Start();
         _timer.Start();
@@ -174,11 +176,23 @@ internal sealed class MainForm : Form
         _connect.Enabled = s.State is LinkState.WaitingForPhone or LinkState.Stopped or LinkState.Error;
         _connect.BackColor = _connect.Enabled ? Theme.Accent : Theme.Button;
         _shot.Enabled = live;
+        if (live) FitWindow();
         ShowRecording();
         if (!live && _phoneRecording != null) _ = TogglePhoneRecording(); // keep what was recorded so far
     }
 
-    // Always two lines, so that the buttons below don't move.
+    /// <summary>Gives the window the phone's shape, unless the user has chosen a size.</summary>
+    private void FitWindow()
+    {
+        if (ClientSize != _untouched || WindowState != FormWindowState.Normal || !_panel.Visible) return;
+        var f = _session.Frames.Info;
+        var picture = ViewMap.RotatedSize(f, f.UprightRotation + _view.ExtraRotation);
+        if (picture.Width > picture.Height) return; // lying on its side; it will be turned back
+        ClientSize = new Size(_panel.Width + (int)Math.Round((double)ClientSize.Height * picture.Width / picture.Height), ClientSize.Height);
+        _untouched = ClientSize;
+    }
+
+    // Always three lines, so that the buttons below don't move.
     private void ShowState(Status s) => _status.Text = (s.Phone.Length > 0 ? s.Phone : "No phone") + "\n" + s.State switch
     {
         LinkState.NoPhone => "Not connected",
@@ -186,7 +200,15 @@ internal sealed class MainForm : Form
         LinkState.Live => $"Live{_fps}",
         LinkState.Stopped => "Stopped",
         _ => "Not working",
-    };
+    } + "\n" + Sizes(s);
+
+    private string Sizes(Status s)
+    {
+        string screen = Lumia.Find(s.Phone) is { } phone ? $"Screen {phone.Screen.Width}x{phone.Screen.Height}" : "";
+        if (s.State != LinkState.Live) return screen;
+        var f = _session.Frames.Info;
+        return $"{(screen.Length > 0 ? screen + ", " : "")}USB {f.Width}x{f.Height}";
+    }
 
     private void ShowRecording()
     {
@@ -268,7 +290,7 @@ internal sealed class MainForm : Form
 
     private void CopyReport()
     {
-        Clipboard.SetText($"{UsbPhoneFinder.Report()}\r\nState: {_session.Status}\r\n{_session.Traffic}");
+        Clipboard.SetText($"{UsbPhoneFinder.Report()}\r\nState: {_session.Status}\r\nSizes: {_session.Frames.Info}\r\n{_session.Traffic}");
         _message.Text = "USB report copied to the clipboard.";
     }
 
