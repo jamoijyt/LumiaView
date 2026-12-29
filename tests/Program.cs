@@ -15,6 +15,7 @@ if (args is ["--decode", var bin])
     return 0;
 }
 if (args is ["--probe", var folder]) return Probe.Run(folder);
+if (args is ["--sound", var output]) return SoundProbe.Run(output);
 
 if (args is ["--bench", var shot])
 {
@@ -423,6 +424,90 @@ void WindowRecording()
     ui.Join();
 }
 
+void SoundTiming()
+{
+    const long ms = 10_000;
+    short[] Track(int lengthMs, params (double AtMs, int Ms, short Level)[] packets)
+    {
+        var output = new MemoryStream();
+        var track = new SoundTrack(new ScriptedSound(packets.Select(p => (1000 * ms + (long)(p.AtMs * ms), p.Ms * 48, p.Level))), output, 1000 * ms);
+        track.Advance(() => TimeSpan.FromMilliseconds(lengthMs), true);
+        return System.Runtime.InteropServices.MemoryMarshal.Cast<byte, short>(output.ToArray()).ToArray();
+    }
+    int First(short[] t, short level) => Array.IndexOf(t, level) / 2;
+    int Count(short[] t, short level) => t.Count(x => x == level) / 2;
+
+    var plain = Track(1000, (-50, 100, 1), (500, 100, 2));
+    Check(plain.Length == 96000 && First(plain, 1) == 0 && Count(plain, 1) == 50 * 48 && First(plain, 2) == 500 * 48 && Count(plain, 2) == 100 * 48, "sound: early start is trimmed and gaps become silence");
+    var drift = Track(1000, Enumerable.Range(0, 100).Select(i => (i * 10.01, 10, (short)5)).ToArray());
+    Check(drift.Length == 96000 && drift.Take(95900).All(x => x == 5), "sound: small clock differences cause no gaps");
+    var jump = Track(1000, (0, 100, 1), (180, 100, 2));
+    Check(First(jump, 2) == 180 * 48, "sound: a real gap is kept");
+    var overlap = Track(1000, (0, 200, 1), (100, 200, 2));
+    Check(Count(overlap, 1) == 200 * 48 && Count(overlap, 2) == 100 * 48 && overlap.Length == 96000, "sound: overlapping packets aren't played twice");
+    var late = Track(300, (200, 200, 1), (450, 100, 2));
+    Check(late.Length == 28800 && Count(late, 1) == 100 * 48 && Count(late, 2) == 0, "sound: ends exactly with the video");
+    var stopped = new MemoryStream();
+    new SoundTrack(new ScriptedSound([(0, 48000, 1)]), stopped, 0).Advance(() => TimeSpan.FromMilliseconds(300), false);
+    Check(stopped.Length <= 331 * 192, "sound: what arrives after stopping isn't written");
+    Check(Track(200).Length == 19200, "sound: silence when nothing plays");
+    Check(SoundSource.FriendlyName("Microphone (Lumia 950 A2DP SNK)") == "Lumia 950 only (Bluetooth)" && SoundSource.FriendlyName("Line In (Realtek(R) Audio)") == "Line In (Realtek(R) Audio)", "sound: inputs have readable names");
+}
+
+// The picture turns white and a tone starts at the same moment; both must also be at the same moment in the video.
+void SoundInVideo()
+{
+    Parallel.ForEach(Enum.GetValues<StreamMode>(), mode =>
+    {
+        var phone = new FakePhone { Solid = Color.Black };
+        using var s = new PhoneSession(phone);
+        s.Start();
+        Until(() => s.Status.State == LinkState.Live);
+        string file = Path.Combine(temp, $"sound-{mode}.mp4");
+        var sound = new LiveSound();
+        var r = new PhoneRecorder(Recorder.FindFfmpeg()!, s.Frames, () => 0, file, mode, () => sound);
+        Until(() => r.Elapsed.TotalSeconds > 1.5);
+        phone.Solid = Color.White;
+        sound.On = true;
+        double at = r.Elapsed.TotalSeconds;
+        Until(() => r.Elapsed.TotalSeconds > 3);
+        r.StopAsync().Wait();
+        var (picture, tone, length) = SoundProbe.Onsets(file);
+        Check(Math.Abs(tone - at) < 0.04 && Math.Abs(picture - at) < 0.1, $"{mode} video with sound: change at {at:F2} s, tone at {tone:F2} s, picture at {picture:F2} s");
+        Check(Math.Abs(length - r.Elapsed.TotalSeconds) < 0.05 && r.SoundHeard && sound.Disposed, $"{mode} video with sound: sound is {length:F2} s of {r.Elapsed.TotalSeconds:F2} s");
+    });
+
+    string whole = Path.Combine(temp, "sound-whole.mp4");
+    using (var phone = new PhoneSession(new FakePhone()))
+    {
+        phone.Start();
+        Until(() => phone.Status.State == LinkState.Live);
+        var r = new PhoneRecorder(Recorder.FindFfmpeg()!, phone.Frames, () => 0, whole, StreamMode.Performance, () => new LiveSound { On = true });
+        Until(() => r.Elapsed.TotalSeconds > 1);
+        r.StopAsync().Wait();
+    }
+    var begins = SoundProbe.Onsets(whole).Tone;
+    Check(begins is >= 0 and < 0.03, $"sound that is already playing is there from the start (after {begins * 1000:F0} ms)");
+
+    var empty = new PhoneRecorder(Recorder.FindFfmpeg()!, MakeStore(), () => 0, Path.Combine(temp, "never.mp4"), StreamMode.Performance, () => new LiveSound());
+    var stop = empty.StopAsync();
+    try { Check(stop.Wait(8000), "stopping at once with sound doesn't hang"); } catch (AggregateException) { Check(true, "stopping at once with sound doesn't hang"); }
+
+    using var real = SoundSource.Pc.Open();
+    byte[] buffer = [];
+    Until(() => real.Read(ref buffer, out _) > 0, 300);
+    Check(true, $"Windows sound opens; {SoundSource.Inputs().Count} inputs found");
+}
+
+FrameStore MakeStore()
+{
+    var raw = MakeFrame(450, 800, 16, 28, 0);
+    Protocol.TryParse(raw, out var info, out int stride, out int offset);
+    var store = new FrameStore();
+    store.Update(raw, info, stride, offset);
+    return store;
+}
+
 void RealUsb()
 {
     var finder = new UsbPhoneFinder();
@@ -431,13 +516,22 @@ void RealUsb()
     Check(UsbPhoneFinder.Report().Contains("Projection interface found"), "USB report works");
 }
 
-var groups = new Action[] { InputFormat, Framing, Mapping, Drawing, Session, PicturePosition, PhoneList, EveryResolution, QualityMode, SplitReads, PhoneRecording, WindowRecording, RealUsb }
-    .Select(t => (Name: t.Method.Name.Split("g__")[^1].Split('|')[0], Task: Task.Factory.StartNew(() =>
-    {
-        try { t(); } catch (Exception e) { Check(false, $"{t.Method.Name}: {e.GetBaseException()}"); }
-    }, TaskCreationOptions.LongRunning))).ToArray();
-Task.WaitAll(groups.Select(g => g.Task).ToArray(), 40000);
-foreach (var g in groups.Where(g => !g.Task.IsCompleted)) Check(false, $"{g.Name} is stuck");
+// The simulated phones keep the shared worker threads busy.
+ThreadPool.SetMinThreads(64, 64);
+RunTogether(InputFormat, Framing, Mapping, Drawing, Session, PicturePosition, PhoneList, EveryResolution, QualityMode, SplitReads, PhoneRecording, WindowRecording, SoundTiming, RealUsb);
+RunTogether(SoundInVideo); // measures milliseconds, so not next to ten simulated phones
+
+void RunTogether(params Action[] tests)
+{
+    var groups = tests
+        .Where(t => args is not ["--only", .. var wanted] || wanted.Any(w => t.Method.Name.Contains($"g__{w}|")))
+        .Select(t => (Name: t.Method.Name.Split("g__")[^1].Split('|')[0], Task: Task.Factory.StartNew(() =>
+        {
+            try { t(); } catch (Exception e) { Check(false, $"{t.Method.Name}: {e.GetBaseException()}"); }
+        }, TaskCreationOptions.LongRunning))).ToArray();
+    Task.WaitAll(groups.Select(g => g.Task).ToArray(), 40000);
+    foreach (var g in groups.Where(g => !g.Task.IsCompleted)) Check(false, $"{g.Name} is stuck");
+}
 Console.WriteLine($"{results.Count - failures} passed, {failures} failed");
 if (failures == 0) Directory.Delete(temp, true);
 Environment.Exit(failures == 0 ? 0 : 1);
