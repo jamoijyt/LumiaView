@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Drawing.Imaging;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -13,11 +14,14 @@ internal abstract class Recorder
 {
     protected int Fps { get; }
     private readonly StreamMode _mode;
+    private readonly Func<ISoundReader>? _sound;
     private readonly StringBuilder _log = new();
     private readonly Stopwatch _clock = new();
     private readonly ManualResetEventSlim _stop = new(false);
     private Process _encoder = null!;
     private Thread _thread = null!;
+    private Thread? _soundThread;
+    private long _startTime; // on the SoundTrack.Now clock; 0 until the first picture
 
     public string FilePath { get; }
     /// <summary>Recorded time. Starts with the first picture.</summary>
@@ -25,8 +29,14 @@ internal abstract class Recorder
     /// <summary>True once recording can't go on, e.g. because the disk is full or the window was closed.</summary>
     public virtual bool Ended => !_stop.IsSet && _encoder.HasExited;
 
-    protected Recorder(string filePath, StreamMode mode)
+    /// <summary>False if there was meant to be sound, but only silence was recorded. Valid once stopped.</summary>
+    public bool SoundHeard { get; private set; }
+
+    /// <param name="sound">Opens the sound to record, or null for a silent video.</param>
+    protected Recorder(string filePath, StreamMode mode, Func<ISoundReader>? sound)
     {
+        _sound = sound;
+        SoundHeard = sound == null;
         FilePath = filePath;
         _mode = mode;
         Fps = mode == StreamMode.Quality ? 30 : 60;
@@ -34,14 +44,24 @@ internal abstract class Recorder
 
     protected void Start(string ffmpeg, Size size, string pixelFormat, int frameBytes, string filter)
     {
+        string pipe = $"LumiaView-{Guid.NewGuid():N}";
+        // The buffer holds 20 seconds: ffmpeg reads sound late, because the video encoder looks ahead.
+        var server = _sound == null ? null : new NamedPipeServerStream(pipe, PipeDirection.Out, 1, PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly, 0, 20 * SoundTrack.Rate * SoundTrack.FrameBytes);
+        string[] soundInput = _sound == null ? [] :
+            ["-f", "s16le", "-ar", $"{SoundTrack.Rate}", "-ac", "2", "-probesize", "32", "-analyzeduration", "0", "-i", $@"\\.\pipe\{pipe}", "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k"];
         _encoder = Launch(ffmpeg,
         [
-            "-y", "-f", "rawvideo", "-pix_fmt", pixelFormat, "-s", $"{size.Width}x{size.Height}", "-r", $"{Fps}", "-i", "-",
+            "-y", "-f", "rawvideo", "-pix_fmt", pixelFormat, "-s", $"{size.Width}x{size.Height}", "-r", $"{Fps}", "-i", "-", .. soundInput,
             "-vf", filter, "-c:v", "libx264", "-preset", _mode == StreamMode.Quality ? "medium" : "veryfast", "-crf", _mode == StreamMode.Quality ? "14" : "18", "-pix_fmt", "yuv420p",
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
             "-movflags", "+faststart", FilePath,
         ], input: true);
         _thread = new Thread(() => Run(new byte[frameBytes])) { IsBackground = true, Name = "Recorder" };
+        if (server != null)
+        {
+            _soundThread = new Thread(() => RunSound(server, pipe)) { IsBackground = true, Name = "Sound recorder" };
+            _soundThread.Start(); // first, because opening a sound device takes a moment
+        }
         _thread.Start();
     }
 
@@ -73,6 +93,7 @@ internal abstract class Recorder
         await Task.Run(() =>
         {
             _thread.Join();
+            _soundThread?.Join();
             if (!_encoder.WaitForExit(60000)) { _encoder.Kill(); throw new IOException("ffmpeg didn't finish the file."); }
             _encoder.WaitForExit(); // also drains stderr
         });
@@ -94,6 +115,7 @@ internal abstract class Recorder
                 if (!started && Update(picture))
                 {
                     started = true;
+                    Volatile.Write(ref _startTime, SoundTrack.Now);
                     if (!stopping) _clock.Start();
                 }
                 if (started)
@@ -108,6 +130,48 @@ internal abstract class Recorder
         }
         catch (IOException) { } // ffmpeg quit; StopAsync reports why
         finally { Finished(); }
+    }
+
+    // Uses no shared worker threads, so nothing else the app does can hold up the sound.
+    private void RunSound(NamedPipeServerStream pipe, string name)
+    {
+        bool connected = false;
+        var connecting = new Thread(() => { try { pipe.WaitForConnection(); Volatile.Write(ref connected, true); } catch (IOException) { } }) { IsBackground = true, Name = "Sound pipe" };
+        connecting.Start();
+        try
+        {
+            using var reader = _sound!();
+            SoundTrack? track = null;
+            byte[] early = [];
+            reader.Read(ref early, out _); // opens the device now, even if the first picture is already there
+            while (true)
+            {
+                bool stopping = _stop.IsSet;
+                if (stopping) Thread.Sleep(100); // the last bit of sound is still on its way
+                long start = Volatile.Read(ref _startTime);
+                if (start == 0) while (reader.Read(ref early, out _) > 0) { } // too early for the video
+                else if (track == null && Volatile.Read(ref connected)) track = new SoundTrack(reader, pipe, start);
+                track?.Advance(() => _clock.Elapsed, stopping);
+                if (track != null && stopping)
+                {
+                    SoundHeard = track.Heard;
+                    pipe.WaitForPipeDrain();
+                    return;
+                }
+                // Without a picture there is no video; closing the pipe lets ffmpeg end.
+                if (_encoder.HasExited || (stopping && start == 0 && !_thread.IsAlive)) return;
+                if (!stopping) _stop.Wait(10);
+            }
+        }
+        catch (IOException) { } // ffmpeg quit; StopAsync reports why
+        finally
+        {
+            if (!Volatile.Read(ref connected))
+                try { using var nobody = new NamedPipeClientStream(".", name, PipeDirection.In); nobody.Connect(0); } // ends the wait
+                catch (Exception e) when (e is IOException or TimeoutException or UnauthorizedAccessException) { }
+            connecting.Join();
+            pipe.Dispose();
+        }
     }
 
     /// <summary>Looks next to the app, then on PATH.</summary>
@@ -131,7 +195,7 @@ internal sealed class PhoneRecorder : Recorder
 
     /// <param name="extraRotation">Rotation chosen by the user, on top of the phone's own orientation.</param>
     /// <param name="mode">Quality records at twice the size, so careful scaling isn't left to the video player.</param>
-    public PhoneRecorder(string ffmpeg, FrameStore frames, Func<int> extraRotation, string path, StreamMode mode) : base(path, mode)
+    public PhoneRecorder(string ffmpeg, FrameStore frames, Func<int> extraRotation, string path, StreamMode mode, Func<ISoundReader>? sound = null) : base(path, mode, sound)
     {
         _mode = mode;
         _frames = frames;
@@ -185,7 +249,7 @@ internal sealed class WindowRecorder : Recorder
 
     public override bool Ended => _closed || base.Ended;
 
-    public WindowRecorder(string ffmpeg, IntPtr window, string path, StreamMode mode) : base(path, mode)
+    public WindowRecorder(string ffmpeg, IntPtr window, string path, StreamMode mode, Func<ISoundReader>? sound = null) : base(path, mode, sound)
     {
         if (DwmGetWindowAttribute(window, 9 /* visible bounds */, out var r, Marshal.SizeOf<Rect>()) != 0) throw new IOException("The window is gone.");
         var size = new Size((r.Right - r.Left) & ~1, (r.Bottom - r.Top) & ~1);

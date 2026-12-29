@@ -13,7 +13,10 @@ internal sealed class MainForm : Form
     private readonly Label _message = Caption("", Theme.Dim);
     private readonly FlatKey _connect = new("Connect", Theme.Accent), _record = new("Record"), _shot = new("Screenshot"),
         _recordContinuum = new("Record Continuum"), _onTop = new("Always on top"),
-        _performance = new("Performance"), _quality = new("Quality");
+        _performance = new("Performance"), _quality = new("Quality"),
+        _soundKey = new("") { AutoEllipsis = true }, _bluetoothKey = new("") { AutoEllipsis = true };
+    private readonly BluetoothSound _bluetooth = new();
+    private SoundSource? _sound = SoundSource.Pc; // null: recordings are silent
     private readonly Stopwatch _fpsClock = Stopwatch.StartNew();
     private string _fps = "";
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 500 };
@@ -60,6 +63,10 @@ internal sealed class MainForm : Form
         Row(_recordContinuum);
         Add(Caption("On the phone, open Continuum (or Settings > Devices > Connect), then pick this PC.", Theme.Dim));
 
+        Heading("Sound");
+        Row(_soundKey);
+        Row(_bluetoothKey);
+
         Heading("Files and help");
         var videos = new FlatKey("Recordings");
         var pictures = new FlatKey("Screenshots");
@@ -82,6 +89,13 @@ internal sealed class MainForm : Form
         _tips.SetToolTip(_quality, "Smoother colours and sharper scaling at up to 30 frames per second. Recordings are 30 fps, twice the size.");
         SetMode(StreamMode.Performance);
 
+        _tips.SetToolTip(_soundKey, "What recordings take their sound from. PC sound is everything this PC plays.");
+        _tips.SetToolTip(_bluetoothKey, "The USB cable carries no sound, but a paired phone can use this PC as its Bluetooth speaker.");
+        ShowSound();
+        _soundKey.Click += (_, _) => ChooseSound();
+        _bluetoothKey.Click += async (_, _) => await ChooseBluetoothPhone();
+        _bluetooth.Changed += () => OnWindowThread(ShowSound);
+
         _performance.Click += (_, _) => SetMode(StreamMode.Performance);
         _quality.Click += (_, _) => SetMode(StreamMode.Quality);
         _connect.Click += (_, _) => _session.Reconnect();
@@ -96,11 +110,13 @@ internal sealed class MainForm : Form
         pictures.Click += (_, _) => Try(() => OpenFolder(Pictures));
         report.Click += (_, _) => Try(CopyReport);
         _timer.Tick += async (_, _) => await Tick();
-        _session.StatusChanged += () =>
-        {
-            if (!IsHandleCreated) return;
-            try { BeginInvoke(ShowStatus); } catch (InvalidOperationException) { }
-        };
+        _session.StatusChanged += () => OnWindowThread(ShowStatus);
+    }
+
+    private void OnWindowThread(Action action)
+    {
+        if (!IsHandleCreated) return;
+        try { BeginInvoke(action); } catch (InvalidOperationException) { } // closing
     }
 
     private static string Videos => Folder(Environment.SpecialFolder.MyVideos);
@@ -247,13 +263,79 @@ internal sealed class MainForm : Form
         if (_continuumRecording?.Ended == true) await ToggleContinuumRecording();
     }
 
+    // ---- sound ----
+
+    private void ShowSound()
+    {
+        _soundKey.Text = $"Record: {_sound?.Name ?? "no sound"}";
+        _bluetoothKey.Text = _bluetooth.Phone is not { } phone ? "Play phone sound here" : _bluetooth.Playing ? $"Playing {phone}" : $"Waiting for {phone}";
+        _bluetoothKey.BackColor = _bluetooth.Playing ? Theme.Accent : Theme.Button;
+    }
+
+    /// <summary>What to hand to a recorder. Throws if the chosen input was unplugged, before anything is recorded.</summary>
+    private Func<ISoundReader>? OpenSound()
+    {
+        if (_sound is { Playback: false } input && !SoundSource.Inputs().Exists(i => i.Id == input.Id))
+            throw new IOException($"{input.Name} isn't connected. Choose another sound to record.");
+        return _sound == null ? null : _sound.Open;
+    }
+
+    private void ChooseSound() => Try(() =>
+    {
+        var menu = new ContextMenuStrip();
+        void Choice(string text, SoundSource? source) =>
+            menu.Items.Add(new ToolStripMenuItem(text, null, (_, _) => { _sound = source; ShowSound(); }) { Checked = _sound?.Id == source?.Id && _sound == null == (source == null) });
+        Choice("No sound", null);
+        Choice("PC sound (everything this PC plays)", SoundSource.Pc);
+        menu.Items.Add(new ToolStripSeparator());
+        foreach (var input in SoundSource.Inputs()) Choice(input.Name, input);
+        ShowMenu(menu, _soundKey);
+    });
+
+    private async Task ChooseBluetoothPhone()
+    {
+        List<(string Id, string Name)> phones;
+        try { phones = await BluetoothSound.FindPhones(); }
+        catch (Exception e) { _message.Text = $"Bluetooth sound isn't available: {e.Message}"; return; }
+        if (_closing) return;
+
+        var menu = new ContextMenuStrip();
+        foreach (var (id, name) in phones)
+            menu.Items.Add(new ToolStripMenuItem(name, null, async (_, _) => await PlayPhone(id, name)) { Checked = id == _bluetooth.PhoneId });
+        if (_bluetooth.Phone != null) menu.Items.Add("Stop playing phone sound", null, (_, _) => _bluetooth.Disconnect());
+        if (menu.Items.Count > 0) menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Pair a phone...", null, (_, _) => Try(() =>
+        {
+            Process.Start(new ProcessStartInfo("ms-settings:bluetooth") { UseShellExecute = true })?.Dispose();
+            _message.Text = "Turn on Bluetooth on the phone, pair it in Windows' settings, then press Play phone sound here again.";
+        }));
+        ShowMenu(menu, _bluetoothKey);
+    }
+
+    private async Task PlayPhone(string id, string name)
+    {
+        _message.Text = $"Connecting to {name}...";
+        try
+        {
+            await _bluetooth.Connect(id, name);
+            _message.Text = $"{name} now plays through this PC.";
+        }
+        catch (Exception e) { _message.Text = e.Message; }
+    }
+
+    private void ShowMenu(ContextMenuStrip menu, Control below)
+    {
+        menu.Closed += (_, _) => BeginInvoke(menu.Dispose); // after the click has been handled
+        menu.Show(below, new Point(0, below.Height));
+    }
+
     // ---- actions ----
 
     private async Task TogglePhoneRecording()
     {
         if (_phoneRecording is { } running) { _phoneRecording = null; await Finish(running); }
         else if (_session.Status.State == LinkState.Live)
-            Try(() => _phoneRecording = new PhoneRecorder(Ffmpeg(), _session.Frames, () => _view.ExtraRotation, NewFile(Videos, "Phone", "mp4"), _view.Mode));
+            Try(() => _phoneRecording = new PhoneRecorder(Ffmpeg(), _session.Frames, () => _view.ExtraRotation, NewFile(Videos, "Phone", "mp4"), _view.Mode, OpenSound()));
         ShowRecording();
     }
 
@@ -261,7 +343,7 @@ internal sealed class MainForm : Form
     {
         if (_continuumRecording is { } running) { _continuumRecording = null; await Finish(running); }
         else if (Continuum.FindWindow() is not 0 and var window)
-            Try(() => _continuumRecording = new WindowRecorder(Ffmpeg(), window, NewFile(Videos, "Continuum", "mp4"), _view.Mode));
+            Try(() => _continuumRecording = new WindowRecorder(Ffmpeg(), window, NewFile(Videos, "Continuum", "mp4"), _view.Mode, OpenSound()));
         ShowRecording();
     }
 
@@ -271,7 +353,7 @@ internal sealed class MainForm : Form
         try
         {
             await recorder.StopAsync();
-            _message.Text = $"Saved {Path.GetFileName(recorder.FilePath)}";
+            _message.Text = $"Saved {Path.GetFileName(recorder.FilePath)}{(recorder.SoundHeard ? "" : ". There was nothing to hear.")}";
         }
         catch (Exception e) { _message.Text = $"The recording failed: {e.Message}"; }
     }
@@ -350,6 +432,7 @@ internal sealed class MainForm : Form
         // Finish recordings first: an MP4 that isn't closed properly can't be played.
         if (_phoneRecording is { } p) { _phoneRecording = null; await Finish(p); }
         if (_continuumRecording is { } c) { _continuumRecording = null; await Finish(c); }
+        _bluetooth.Dispose();
         await Task.Run(_session.Dispose); // tells the phone to stop projecting
         BeginInvoke(Close);
     }

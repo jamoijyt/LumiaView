@@ -33,7 +33,24 @@ The phone only sends a picture when its screen changes, and decides the rate its
 is what is really arriving and being shown.
 
 The phone sends a small picture in 16-bit colour over USB; Quality mode improves that on the PC. The sizes above are for a
-Lumia 950, and the others are listed below. There is no sound and no keyboard input over this link.
+Lumia 950, and the others are listed below. There is no sound and no keyboard input over this link; for sound, see below.
+
+## Sound
+
+The USB cable carries no sound, so it has to reach the PC another way:
+
+| From | How |
+|---|---|
+| Phone | Pair it with the PC over Bluetooth, then press **Play phone sound here** and pick it. The PC becomes its speaker. |
+| Phone, without Bluetooth | Connect the headphone socket to the PC's line or microphone input, then choose that input under **Record**. |
+| Continuum | Nothing to do; the wireless display plays on the PC. |
+
+The **Record** button under Sound decides what goes into videos: everything the PC plays (the usual choice, which also
+includes other programs and notifications), one input, or no sound. If Windows lists the Bluetooth phone as an input of
+its own, choose "... only (Bluetooth)" there to leave everything else out.
+
+Bluetooth adds a short delay, so the phone's sound can be slightly behind the picture. Playing phone sound needs
+Windows 10 version 2004 or later. Bluetooth sound has been tried with a real Lumia 950.
 
 ## Supported phones
 
@@ -56,7 +73,7 @@ Microsoft's later cable updater. Continuum itself needs a phone that supports it
 
 1. Press **Open wireless display**.
 2. On the phone, open Continuum (or Settings > Devices > Connect) and pick this PC.
-3. Press **Record Continuum** to record that window. Recordings have no sound.
+3. Press **Record Continuum** to record that window, with the sound chosen under [Sound](#sound).
 
 Lumias send Continuum over Miracast or through a dock, never over a plain USB cable to a PC.
 
